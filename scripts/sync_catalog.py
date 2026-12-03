@@ -6,7 +6,7 @@ import pathlib
 import sys
 import tempfile
 import urllib.request
-from datetime import datetime, timezone
+from hashlib import sha256
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 UPSTREAM_URL = "https://raw.githubusercontent.com/langegen/switch-games/refs/heads/main/switch_games.json"
@@ -65,6 +65,84 @@ def check_custom(entries, label):
             raise ValueError("Duplicate within " + label + ": " + k)
         ids.add(k)
 
+def topic_of(row):
+    value = row.get("topic_id")
+    return str(value).strip() if type(value) in (str, int) else ""
+
+
+def catalog_records(base, overrides):
+    """Resolve legacy overrides and per-release operations in publication order."""
+    if not isinstance(overrides, list) or not all(isinstance(row, dict) for row in overrides):
+        raise ValueError("Le modifiche al catalogo devono essere una lista di oggetti.")
+    rows = {}
+    by_id, by_title = {}, {}
+    customized = set()
+    for row in base:
+        identity = key_for(row)
+        name = str(row.get("title") or row.get("name") or "").strip().casefold()
+        topic = topic_of(row)
+        if not topic or topic in rows:
+            seed = "\0".join((identity, name, topic, str(row.get("url") or ""), str(row.get("version") or "")))
+            topic = "sm-source-" + sha256(seed.encode("utf-8")).hexdigest()[:20]
+            while topic in rows:
+                topic += "-2"
+        rows[topic] = {**row, "topic_id": topic}
+        by_id.setdefault(identity, []).append(topic)
+        by_title.setdefault(name, []).append(topic)
+
+    legacy = [row for row in overrides if "_op" not in row]
+    check_custom(legacy, "custom_games.json (legacy)")
+    # A title-only legacy edit can refer to an upstream record with a Title ID.
+    # Explicit Title ID edits take priority where both old edits apply.
+    for row in sorted(legacy, key=lambda row: key_for(row).startswith("id:")):
+        identity = key_for(row)
+        matches = (by_id.get(identity) if identity.startswith("id:")
+                   else by_title.get(identity.removeprefix("title:")))
+        if matches:
+            for topic in matches:
+                rows[topic] = {**rows[topic], **row, "topic_id": topic}
+                customized.add(topic)
+        else:
+            topic = topic_of(row) or "sm-" + sha256(identity.encode("utf-8")).hexdigest()[:20]
+            if topic in rows:
+                raise ValueError(f"ID voce duplicato: {topic}")
+            rows[topic] = {**row, "topic_id": topic}
+            customized.add(topic)
+
+    operations = set()
+    for edit in overrides:
+        if "_op" not in edit:
+            continue
+        op, topic = edit["_op"], topic_of(edit)
+        if op not in ("add", "patch", "remove") or not topic or topic in operations:
+            raise ValueError(f"Operazione o ID voce non valido: {topic}")
+        operations.add(topic)
+        if op == "remove":
+            rows.pop(topic, None)
+            continue
+        fields = edit.get("fields")
+        if not isinstance(fields, dict) or "topic_id" in fields:
+            raise ValueError(f"Campi non validi per la voce {topic}")
+        if op == "add":
+            if topic in rows:
+                raise ValueError(f"ID voce duplicato: {topic}")
+            row = {"topic_id": topic}
+        elif topic in rows:
+            row = rows[topic].copy()
+        else:
+            continue  # An upstream entry can disappear between synchronizations.
+        for key, value in fields.items():
+            if value is None:
+                row.pop(key, None)
+            else:
+                row[key] = value
+        if not str(row.get("title") or row.get("name") or "").strip():
+            raise ValueError(f"Titolo mancante per la voce {topic}")
+        rows[topic] = row
+        customized.add(topic)
+
+    return rows, customized
+
 def normalize_for_switch(item):
     """Return the client-compatible entry, keeping source fields otherwise intact.
 
@@ -105,8 +183,8 @@ def normalize_for_switch(item):
 def main():
     custom = read_json(ROOT / "data/custom_games.json")
     addons = read_json(ROOT / "data/addons.json")
-    check_custom(custom, "custom_games.json")
-    check_custom(addons, "addons.json")
+    if not isinstance(addons, list) or not all(isinstance(row, dict) for row in addons):
+        raise ValueError("addons.json deve contenere una lista di oggetti.")
     normalized_addons = []
     for entry in addons:
         title = str(entry.get("title") or "").strip()
@@ -129,24 +207,10 @@ def main():
         raise ValueError(f"Upstream has only {len(base)} records; refusing to replace the catalog")
     if any(not isinstance(entry, dict) for entry in base):
         raise ValueError("Upstream contains non-object records")
-    # Preserve EVERY upstream entry (including multiple releases/versions).
-    result = list(base)
-    positions = {}
-    for index, entry in enumerate(result):
-        k = key_for(entry)
-        positions.setdefault(k, []).append(index)
-    for entry in custom:
-        k = key_for(entry)
-        if k in positions:
-            # Apply local metadata to matching entries without dropping versions.
-            for index in positions[k]:
-                result[index] = {**result[index], **entry}
-        else:
-            positions[k] = [len(result)]
-            result.append(entry)
+    result, _ = catalog_records(base, custom)
     # Produce one normalized feed. The upstream JSON is never modified and
     # custom records remain editable independently.
-    output_games = [normalize_for_switch(game) for game in result]
+    output_games = [normalize_for_switch(game) for game in result.values()]
     visible_count = sum(bool(str(item.get("title") or "").strip()) for item in output_games)
     if visible_count < 1000:
         raise ValueError(f"Client-compatible feed has only {visible_count} titles")
